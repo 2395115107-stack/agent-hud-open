@@ -1,6 +1,7 @@
 //! ZCode's (`id: "zcode"`) read-only local account reader.
 //! Opens `~/.zcode/v2/credentials.json` (`enc:v1:` and `enc:v2:` AES-256-GCM credentials)
-//! in memory and queries `https://zcode.z.ai/api/v1/zcode-plan/billing/balance`.
+//! in memory, reads the coding plans it holds a sign-in for (`coding_plan`) and else
+//! queries `https://zcode.z.ai/api/v1/zcode-plan/billing/balance`.
 use crate::account::{
     account_id, read_json_bounded, status, Answer, Host, HttpFailure, HttpRequest, Provider,
     Reading, Unread,
@@ -10,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+mod coding_plan;
 mod credentials;
 use credentials::{detect_version, extract_profile, str_field, v2_dir, Opener, MAX_JSON};
 
@@ -42,7 +44,11 @@ pub fn read(host: &dyn Host) -> Result<Reading, Unread> {
         return Ok(Reading::empty("zcode"));
     }
 
-    let (uid, email, name) = extract_profile(&creds, &opener, &jwt);
+    let profile = extract_profile(&creds, &opener, &jwt);
+    if let Some(reading) = coding_plan::read(host, &creds, &opener, &profile)? {
+        return Ok(reading);
+    }
+    let (uid, email, name) = profile;
     let version = detect_version(host);
     let url = format!("{BALANCE_URL}?app_version={version}");
     let bearer = format!("Bearer {}", jwt.trim());
@@ -56,13 +62,7 @@ pub fn read(host: &dyn Host) -> Result<Reading, Unread> {
             body: None,
             timeout: Duration::from_secs(15),
         })
-        .map_err(|failure| match failure {
-            HttpFailure::Status(401 | 403) => Unread::SignedOut(tr!(
-                "{{name}}'s saved sign-in has ended; sign in again in {{name}}.",
-                name = "ZCode"
-            )),
-            other => other.unread(),
-        })?;
+        .map_err(refused)?;
     parse_balance(&body, uid.as_deref(), email, name)
 }
 
@@ -158,19 +158,29 @@ fn parse_balance(
             "ZCode reports no active plan allowance for this account."
         ));
     }
-    let mut acc = json!({
-        "id": id,
-        "provider": "zcode",
-        "label": label,
-        "plan": plan,
-        "checkedAt": Utc::now().to_rfc3339(),
-        "signIn": "local",
-    });
-    if let Some(email) = email {
-        acc["email"] = json!(email);
-    }
-    reading.account = Some(acc);
+    reading.account = Some(local_account(id, &label, plan, email.as_deref()));
     Ok(reading)
+}
+
+/// The account a local sign-in is read for: signed in locally, read now.
+fn local_account(id: String, label: &str, plan: Option<String>, email: Option<&str>) -> Value {
+    let mut account = json!({"id":id,"provider":"zcode","label":label,"plan":plan,"checkedAt":Utc::now().to_rfc3339(),"signIn":"local"});
+    if let Some(email) = email {
+        account["email"] = json!(email);
+    }
+    account
+}
+
+/// A request ZCode's service refused with 401 or 403: the saved sign-in has
+/// ended. Any other failure, as the HTTP layer words it.
+fn refused(failure: HttpFailure) -> Unread {
+    match failure {
+        HttpFailure::Status(401 | 403) => Unread::SignedOut(tr!(
+            "{{name}}'s saved sign-in has ended; sign in again in {{name}}.",
+            name = "ZCode"
+        )),
+        other => other.unread(),
+    }
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {

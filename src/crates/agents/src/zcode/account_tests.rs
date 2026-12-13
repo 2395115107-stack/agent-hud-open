@@ -1,5 +1,6 @@
 use super::credentials::{credential_key_from_secret, open_value, v2_dir, Opener};
 use super::*;
+use crate::account::account_id;
 use crate::account::fake::FakeHost;
 use crate::account::Answer;
 use crate::account::HttpFailure;
@@ -190,4 +191,134 @@ fn an_unknown_zcode_format_is_not_sent_as_a_token() {
         "ZCode encrypted its sign-in; this system cannot unlock it yet."
     );
     assert!(host.asked.borrow().is_empty());
+}
+
+const QUOTA: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
+const BALANCE: &str = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance?app_version=3.17.2";
+
+/// ZCode's sign-in of the `family` login, its `oauth` values kept in plain
+/// text as a file ZCode 3 wrote may. The profile is `user-1`'s; when `linked`
+/// names a user, that user's BigModel account is linked to the login.
+fn sign_in(family: &str, linked: Option<&str>) -> Value {
+    let mut creds = json!({"zcodejwttoken": "fixture-token", "oauth:active_provider": family});
+    creds[format!("oauth:{family}:access_token")] = json!("plan-token");
+    creds[format!("oauth:{family}:user_info")] =
+        json!(r#"{"id":"user-1","email":"coder@example.com"}"#);
+    if let Some(user) = linked {
+        creds["oauth:linked_bigmodel"] = json!(format!(
+            r#"{{"userId":"{user}","customerId":"customer-1","accessToken":"plan-token"}}"#
+        ));
+    }
+    creds
+}
+
+/// A host whose ZCode holds `creds`.
+fn signed_in(creds: &Value) -> FakeHost {
+    FakeHost::new("/tmp/zc").file(V2_PATH, &creds.to_string())
+}
+
+/// The plan's credit windows as BigModel answers them: five hours and a week.
+fn credit_limits() -> Value {
+    let soon = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    json!({"success": true, "code": 200, "data": {"level": "lite", "limits": [
+        {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "usage": 2000, "currentValue": 500, "remaining": 1500, "percentage": 25, "nextResetTime": soon},
+        {"type": "CREDIT_LIMIT", "unit": 6, "number": 1, "usage": 1000, "currentValue": 50, "remaining": 950, "percentage": 5, "nextResetTime": soon + 604_800_000},
+    ]}})
+}
+
+/// Zhipu's answer for an account with no coding plan.
+fn no_plan() -> Value {
+    json!({"code": 500, "success": false, "msg": "The current user does not have a coding plan"})
+}
+
+/// The balance of a start plan.
+fn start_plan() -> Value {
+    json!({"success": true, "data": {"plans": [{"name": "ZCode Pro", "status": "active"}], "balances": []}})
+}
+
+/// Each window without its account and reset time (it has one), which the
+/// answer fixes.
+fn windows(quotas: &[Value]) -> Value {
+    let mut brief = Vec::new();
+    for q in quotas {
+        let account = q["accountId"].as_str().unwrap();
+        brief.push(json!({"id": q["id"].as_str().unwrap().strip_prefix(account), "vendor": q["vendor"],
+            "window": q["windowDurationSeconds"].as_f64(), "used": q["usedPercent"].as_f64(), "reset": q["resetAt"].is_string(),
+            "native": q["nativeUsage"], "source": q["consumerSource"], "routes": q["consumerRoutes"]}));
+    }
+    json!(brief)
+}
+
+/// That `host` was asked exactly `requests`, each an address and its sign-in.
+fn asked(host: &FakeHost, requests: &[(&str, &str)]) {
+    let requests: Vec<_> = requests
+        .iter()
+        .map(|(url, token)| (url.to_string(), Some(format!("Bearer {token}"))))
+        .collect();
+    assert_eq!(*host.asked.borrow(), requests);
+}
+
+#[test]
+fn reads_the_coding_plan_through_the_bigmodel_account_linked_to_the_login() {
+    let host = signed_in(&sign_in("zai_cn", Some("user-1")));
+    let host = host.answer_for(QUOTA, "Bearer plan-token", Ok(credit_limits()));
+    let reading = read(&host).unwrap();
+    let mut account = reading.account.unwrap();
+    account.as_object_mut().unwrap().remove("checkedAt");
+    assert_eq!(
+        account,
+        json!({"id": account_id("zcode", &["customer-1"]), "provider": "zcode", "label": "coder@example.com",
+        "email": "coder@example.com", "plan": "lite", "signIn": "local"})
+    );
+    assert_eq!(
+        windows(&reading.quotas),
+        json!([
+            {"id": ":CREDIT_LIMIT:3:5", "vendor": "zcode", "window": 18000.0, "used": 25.0, "reset": true,
+             "native": {"used": 500.0, "capacity": 2000.0, "unit": "credits"}, "source": "zcode", "routes": ["zhipuai-coding-plan", "pi#zai-coding-cn"]},
+            {"id": ":CREDIT_LIMIT:6:1", "vendor": "zcode", "window": 604800.0, "used": 5.0, "reset": true,
+             "native": {"used": 50.0, "capacity": 1000.0, "unit": "credits"}, "source": "zcode", "routes": ["zhipuai-coding-plan", "pi#zai-coding-cn"]},
+        ])
+    );
+    // The plan's endpoint alone: the start plan's is not asked.
+    asked(&host, &[(QUOTA, "plan-token")]);
+}
+
+#[test]
+fn a_login_of_the_plan_family_reads_it_with_its_own_sign_in() {
+    let host = signed_in(&sign_in("bigmodel", None));
+    let host = host.answer_for(QUOTA, "Bearer plan-token", Ok(credit_limits()));
+    let reading = read(&host).unwrap();
+    let id = account_id("zcode", &["user-1"]);
+    assert_eq!(reading.account.unwrap()["id"], id.as_str());
+    assert_eq!(reading.quotas.len(), 2);
+    asked(&host, &[(QUOTA, "plan-token")]);
+}
+
+#[test]
+fn without_a_coding_plan_the_start_plan_is_read_as_before() {
+    let host = signed_in(&sign_in("bigmodel", None));
+    let host = host
+        .answer_for(QUOTA, "Bearer plan-token", Ok(no_plan()))
+        .answer_for(BALANCE, "Bearer fixture-token", Ok(start_plan()));
+    let reading = read(&host).unwrap();
+    assert_eq!(reading.account.unwrap()["plan"], "ZCode Pro");
+    asked(&host, &[(QUOTA, "plan-token"), (BALANCE, "fixture-token")]);
+}
+
+#[test]
+fn a_linked_account_of_another_login_is_not_used() {
+    let host = signed_in(&sign_in("zai_cn", Some("someone-else")));
+    let host = host.answer_for(BALANCE, "Bearer fixture-token", Ok(start_plan()));
+    assert!(read(&host).unwrap().account.is_some());
+    asked(&host, &[(BALANCE, "fixture-token")]);
+}
+
+#[test]
+fn an_ended_coding_plan_sign_in_is_signed_out() {
+    // The service refuses it in the answer as well as with the status.
+    for answer in [Err(HttpFailure::Status(401)), Ok(json!({"code": 403}))] {
+        let host = signed_in(&sign_in("zai_cn", Some("user-1")));
+        let host = host.answer_for(QUOTA, "Bearer plan-token", answer);
+        assert_eq!(read(&host).err().unwrap().kind(), "signedOut");
+    }
 }
